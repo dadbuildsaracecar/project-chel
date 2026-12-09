@@ -7,7 +7,7 @@
 
 <script type="module">
   import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
-  import { getFirestore, doc, getDoc, setDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
+  import { getFirestore, doc, getDoc, setDoc, updateDoc, deleteField, FieldPath, collection, query, where, orderBy, limit, documentId, getDocs, onSnapshot } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
   import { getAuth, signInWithEmailAndPassword, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
 
   const firebaseConfig = {
@@ -24,35 +24,156 @@
   const auth = getAuth(app);
 
   window.chelIsEditor = false;
+  window.chelPartsSynced = false;
+  window.chelBackupStatus = 'pending';
+
+  // A document is only "synced" once a snapshot has come from the SERVER (not the local cache).
+  // Nothing may be written to a document until it has synced, so a failed/partial load can never
+  // overwrite the real data with defaults.
+  const syncFlags = { partsState:false, tools:false, customParts:false, resolvedIssues:false };
+  let lastPartsData = null;
+  let backupDone = false;
+
+  function localDateStr(){
+    const d = new Date();
+    const m = String(d.getMonth()+1).padStart(2,'0');
+    const day = String(d.getDate()).padStart(2,'0');
+    return d.getFullYear() + '-' + m + '-' + day;
+  }
+  function backupChanged(){ window.dispatchEvent(new Event('chel-sync-changed')); }
+
+  // One automatic backup per day (created only if today's doesn't exist yet), taken from server-confirmed data.
+  async function tryDailyBackup(){
+    try{
+      if(backupDone || !auth.currentUser || !window.chelPartsSynced || !lastPartsData) return;
+      if(Object.keys(lastPartsData).length < 20) return;
+      backupDone = true;
+      const ref = doc(db, 'chel', 'backup-partsState-' + localDateStr());
+      const existing = await getDoc(ref);
+      if(existing.exists()){
+        window.chelBackupStatus = 'ok (today\'s backup already saved)';
+      } else {
+        await setDoc(ref, { data: JSON.parse(JSON.stringify(lastPartsData)), savedAt: Date.now(), kind: 'daily' });
+        window.chelBackupStatus = 'ok (saved today\'s backup)';
+      }
+      backupChanged();
+    }catch(e){
+      console.error('daily backup failed', e);
+      window.chelBackupStatus = 'FAILED: ' + (e && e.message ? e.message : e);
+      backupChanged();
+    }
+  }
 
   window.chelFirebase = {
     onPartsStateChange(callback){
       const ref = doc(db, 'chel', 'partsState');
-      return onSnapshot(ref, (snap) => {
-        callback(snap.exists() ? (snap.data().data || {}) : {});
+      return onSnapshot(ref, { includeMetadataChanges: true }, (snap) => {
+        const synced = !snap.metadata.fromCache;
+        syncFlags.partsState = synced;
+        window.chelPartsSynced = synced;
+        const exists = snap.exists();
+        const data = exists ? (snap.data().data || {}) : {};
+        lastPartsData = (synced && exists) ? data : null;
+        callback(data, { synced, exists });
+        tryDailyBackup();
       }, (err) => {
+        syncFlags.partsState = false;
+        window.chelPartsSynced = false;
         console.error('partsState listener error', err);
+        backupChanged();
       });
     },
-    async setPartsState(obj){
+    // Writes ONE part's entry only. Never rewrites the whole document.
+    async setPartEntry(id, entry){
+      if(!window.chelPartsSynced){ console.error('setPartEntry blocked: live data not loaded from server yet'); return false; }
+      const ref = doc(db, 'chel', 'partsState');
+      const clean = JSON.parse(JSON.stringify(entry));
       try{
-        const clean = JSON.parse(JSON.stringify(obj));
-        await setDoc(doc(db, 'chel', 'partsState'), { data: clean });
+        await updateDoc(ref, new FieldPath('data', id), clean);
         return true;
       }catch(e){
-        console.error('setPartsState failed', e);
+        if(e && e.code === 'not-found'){
+          try{ await setDoc(ref, { data: { [id]: clean } }); return true; }
+          catch(e2){ console.error('setPartEntry create failed', e2); return false; }
+        }
+        console.error('setPartEntry failed', e);
         return false;
+      }
+    },
+    async deletePartEntry(id){
+      if(!window.chelPartsSynced){ console.error('deletePartEntry blocked: live data not loaded from server yet'); return false; }
+      try{
+        await updateDoc(doc(db, 'chel', 'partsState'), new FieldPath('data', id), deleteField());
+        return true;
+      }catch(e){
+        console.error('deletePartEntry failed', e);
+        return false;
+      }
+    },
+    // Manual backup (also used automatically before a restore).
+    async saveBackupNow(label, data){
+      try{
+        const key = 'backup-partsState-' + label + '-' + Date.now();
+        await setDoc(doc(db, 'chel', key), { data: JSON.parse(JSON.stringify(data || {})), savedAt: Date.now(), kind: label });
+        return { ok:true, key };
+      }catch(e){
+        console.error('saveBackupNow failed', e);
+        return { ok:false, message: e && e.message ? e.message : String(e) };
+      }
+    },
+    async listBackups(max){
+      try{
+        const q = query(collection(db, 'chel'),
+          where(documentId(), '>=', 'backup-partsState-'),
+          where(documentId(), '<', 'backup-partsState.'),
+          orderBy(documentId(), 'desc'), limit(max || 40));
+        const snap = await getDocs(q);
+        const out = [];
+        snap.forEach(d => {
+          const v = d.data() || {};
+          out.push({ key: d.id, savedAt: v.savedAt || 0, kind: v.kind || 'daily', data: v.data || {} });
+        });
+        return { ok:true, backups: out };
+      }catch(e){
+        console.error('listBackups failed', e);
+        return { ok:false, message: e && e.message ? e.message : String(e) };
+      }
+    },
+    // Restore: writes each id's entry (replacing that part's saved state). Parts not in obj are left alone.
+    async restorePartsState(obj){
+      if(!window.chelPartsSynced) return { ok:false, message:'Live data has not loaded from the server yet.' };
+      try{
+        const ref = doc(db, 'chel', 'partsState');
+        const ids = Object.keys(obj);
+        for(let k = 0; k < ids.length; k += 200){
+          const args = [];
+          ids.slice(k, k+200).forEach(id => {
+            args.push(new FieldPath('data', id), JSON.parse(JSON.stringify(obj[id])));
+          });
+          try{
+            await updateDoc(ref, ...args);
+          }catch(e){
+            if(e && e.code === 'not-found'){ await setDoc(ref, { data: {} }); await updateDoc(ref, ...args); }
+            else throw e;
+          }
+        }
+        return { ok:true, count: ids.length };
+      }catch(e){
+        console.error('restorePartsState failed', e);
+        return { ok:false, message: e && e.message ? e.message : String(e) };
       }
     },
     onToolsChange(callback){
       const ref = doc(db, 'chel', 'tools');
-      return onSnapshot(ref, (snap) => {
+      return onSnapshot(ref, { includeMetadataChanges: true }, (snap) => {
+        syncFlags.tools = !snap.metadata.fromCache;
         callback(snap.exists() ? (snap.data().data || null) : null);
       }, (err) => {
         console.error('tools listener error', err);
       });
     },
     async setTools(arr){
+      if(!syncFlags.tools){ console.error('setTools blocked: not synced from server'); return false; }
       try{
         const clean = JSON.parse(JSON.stringify(arr));
         await setDoc(doc(db, 'chel', 'tools'), { data: clean });
@@ -64,13 +185,15 @@
     },
     onCustomPartsChange(callback){
       const ref = doc(db, 'chel', 'customParts');
-      return onSnapshot(ref, (snap) => {
+      return onSnapshot(ref, { includeMetadataChanges: true }, (snap) => {
+        syncFlags.customParts = !snap.metadata.fromCache;
         callback(snap.exists() ? (snap.data().data || []) : []);
       }, (err) => {
         console.error('customParts listener error', err);
       });
     },
     async setCustomParts(arr){
+      if(!syncFlags.customParts){ console.error('setCustomParts blocked: not synced from server'); return false; }
       try{
         const clean = JSON.parse(JSON.stringify(arr));
         await setDoc(doc(db, 'chel', 'customParts'), { data: clean });
@@ -82,13 +205,15 @@
     },
     onResolvedIssuesChange(callback){
       const ref = doc(db, 'chel', 'resolvedIssues');
-      return onSnapshot(ref, (snap) => {
+      return onSnapshot(ref, { includeMetadataChanges: true }, (snap) => {
+        syncFlags.resolvedIssues = !snap.metadata.fromCache;
         callback(snap.exists() ? (snap.data().data || []) : []);
       }, (err) => {
         console.error('resolvedIssues listener error', err);
       });
     },
     async setResolvedIssues(arr){
+      if(!syncFlags.resolvedIssues){ console.error('setResolvedIssues blocked: not synced from server'); return false; }
       try{
         const clean = JSON.parse(JSON.stringify(arr));
         await setDoc(doc(db, 'chel', 'resolvedIssues'), { data: clean });
@@ -114,6 +239,7 @@
   onAuthStateChanged(auth, (user) => {
     window.chelIsEditor = !!user;
     window.dispatchEvent(new CustomEvent('chel-auth-changed', { detail: { loggedIn: !!user, email: user ? user.email : null } }));
+    tryDailyBackup();
   });
 
   window.dispatchEvent(new Event('chel-firebase-ready'));
@@ -185,6 +311,18 @@
   }
   .auth-bar #authLoginForm{display:flex; align-items:center; gap:6px; flex-wrap:wrap;}
   .auth-bar #authError{color:#e0b0a8; font-size:0.72rem;}
+  .sync-banner{
+    margin-bottom:18px; padding:8px 12px; border:1px solid var(--racing-red);
+    background:rgba(184,48,42,0.14); color:var(--paper); border-radius:4px;
+    font-family:'IBM Plex Mono',monospace; font-size:0.78rem; line-height:1.5;
+  }
+  .data-safety .ds-label{color:var(--brass); font-weight:600; text-transform:uppercase; letter-spacing:1px;}
+  .data-safety .ds-status{color:var(--muted); font-size:0.72rem; flex-basis:100%;}
+  .backup-panel{margin-bottom:18px; padding:10px 12px; border:1px solid var(--line); background:var(--panel2); border-radius:4px; font-family:'IBM Plex Mono',monospace; font-size:0.76rem;}
+  .backup-panel .bk-row{display:flex; align-items:center; gap:10px; flex-wrap:wrap; padding:5px 0; border-bottom:1px dashed var(--line);}
+  .backup-panel .bk-row:last-child{border-bottom:none;}
+  .backup-panel .bk-row span{flex:1; min-width:180px;}
+  .backup-panel button{background:var(--brass); border:none; color:var(--bg); font-weight:600; padding:4px 10px; border-radius:3px; cursor:pointer; font-size:0.74rem;}
 
 
   .section-label{
@@ -431,6 +569,20 @@
     <button id="authToggleBtn" onclick="chelToggleLoginForm()" style="display:none;">Log In to Edit</button>
     <button id="authLogoutBtn" onclick="chelDoLogout()" style="display:none;">Log Out</button>
   </div>
+
+  <div id="syncBanner" class="sync-banner" style="display:none;"></div>
+
+  <div id="dataSafety" class="auth-bar data-safety" style="display:none;">
+    <span class="ds-label">Data safety</span>
+    <button onclick="chelExportPurchasedCSV()">Export purchased (CSV)</button>
+    <button onclick="chelDownloadBackupJSON()">Download full backup</button>
+    <button onclick="chelBackupNow()">Back up now</button>
+    <button onclick="chelOpenCloudBackups()">Cloud backups&hellip;</button>
+    <button onclick="document.getElementById('chelRestoreFile').click()">Restore from file&hellip;</button>
+    <input type="file" id="chelRestoreFile" accept=".json,application/json" style="display:none;" onchange="chelRestoreFromFile(this)">
+    <span class="ds-status" id="dsStatus"></span>
+  </div>
+  <div id="backupPanel" class="backup-panel" style="display:none;"></div>
 
   <div class="goals-card">
     <div class="goals-header">
@@ -1750,29 +1902,28 @@ function expandLinkedCategories(){
 }
 
 function loadPartsState(){
-  window.chelFirebase.onPartsStateChange((data) => {
+  window.chelFirebase.onPartsStateChange((data, meta) => {
     partsState = data || {};
-    let needsSeed = false;
+    // Defaults are filled in memory only. They are NEVER written back automatically:
+    // an entry only reaches Firebase when you change that specific part.
     partsData.forEach(p => {
       if(!partsState[p.id]){
         partsState[p.id] = {purchased: !!p.defaultPurchased, link: p.link || '', actualPrice: p.defaultActualPrice, taxPaid: p.defaultTaxPaid};
-        needsSeed = true;
       }
     });
+    chelUpdateSyncUI();
     renderAllParts();
     renderHero();
     renderProjectTotals();
-    if(needsSeed && window.chelIsEditor){
-      window.chelFirebase.setPartsState(partsState);
-    }
     expandLinkedCategories();
   });
 }
 
-async function savePartsState(){
-  const ok = await window.chelFirebase.setPartsState(partsState);
+// Saves ONE part's entry. Blocked (with a warning) until live data has loaded from the server.
+async function savePart(id){
+  const ok = await window.chelFirebase.setPartEntry(id, partsState[id]);
   if(!ok){
-    alert('Save failed — your last change may not have been stored. Try again in a moment.');
+    alert('NOT SAVED. The page has not loaded live data from the server (or the save failed). Refresh the page and try again — your last change is not stored.');
   }
 }
 
@@ -1842,19 +1993,14 @@ function populateNewPartAreaDropdown(){
 function loadCustomParts(){
   window.chelFirebase.onCustomPartsChange((arr) => {
     customParts = arr || [];
-    let needsSeed = false;
     customParts.forEach(p => {
       if(!partsState[p.id]){
         partsState[p.id] = {purchased:false, link:''};
-        needsSeed = true;
       }
     });
     renderAllParts();
     renderHero();
     renderProjectTotals();
-    if(needsSeed && window.chelIsEditor){
-      window.chelFirebase.setPartsState(partsState);
-    }
   });
 }
 
@@ -1879,7 +2025,7 @@ async function addCustomPart(){
   renderHero();
   renderProjectTotals();
   const ok1 = await window.chelFirebase.setCustomParts(customParts);
-  const ok2 = await window.chelFirebase.setPartsState(partsState);
+  const ok2 = await window.chelFirebase.setPartEntry(id, partsState[id]);
   if(!ok1 || !ok2){
     alert('Save failed — your new part may not have been stored. Try again.');
   }
@@ -1893,7 +2039,7 @@ async function deleteCustomPart(id){
   renderHero();
   renderProjectTotals();
   await window.chelFirebase.setCustomParts(customParts);
-  await window.chelFirebase.setPartsState(partsState);
+  await window.chelFirebase.deletePartEntry(id);
 }
 
 const categoryOpenState = {};
@@ -1931,7 +2077,7 @@ function renderAllParts(){
 
 function partRowHTML(p){
   const state = partsState[p.id] || {purchased:false, link:''};
-  const editable = !!window.chelIsEditor;
+  const editable = !!window.chelIsEditor && !!window.chelPartsSynced;
   const dis = editable ? '' : 'disabled';
   const isCustom = p.id.startsWith('custom-');
   const linkHTML = state.purchased && state.link
@@ -2007,7 +2153,7 @@ async function togglePurchased(id, val){
   renderAllParts();
   renderHero();
   renderProjectTotals();
-  await savePartsState();
+  await savePart(id);
 }
 
 async function updateActual(id, field, val){
@@ -2017,13 +2163,13 @@ async function updateActual(id, field, val){
   renderAllParts();
   renderHero();
   renderProjectTotals();
-  await savePartsState();
+  await savePart(id);
 }
 
 async function updateLink(id, val){
   partsState[id] = partsState[id] || {purchased:false, link:''};
   partsState[id].link = val;
-  await savePartsState();
+  await savePart(id);
 }
 
 // init happens once Firebase is confirmed ready (see chel-firebase-ready listener below)
@@ -2042,9 +2188,6 @@ function loadTools(){
       tools = data;
     } else {
       tools = [...DEFAULT_TOOLS];
-      if(window.chelIsEditor){
-        window.chelFirebase.setTools(tools);
-      }
     }
     renderTools();
   });
@@ -2087,6 +2230,129 @@ async function removeTool(i){
   tools.splice(i,1);
   renderTools();
   await saveTools();
+}
+
+// ---------- Sync status, export, backup, restore ----------
+function chelUpdateSyncUI(){
+  const banner = document.getElementById('syncBanner');
+  const ds = document.getElementById('dataSafety');
+  const st = document.getElementById('dsStatus');
+  if(banner){
+    if(window.chelPartsSynced){
+      banner.style.display = 'none';
+    } else {
+      banner.style.display = 'block';
+      banner.textContent = 'Connecting to live data… Until it connects, this page is showing default values, not your saved data, and editing is turned off. If this stays, refresh the page. Nothing is saved or overwritten while it waits.';
+    }
+  }
+  if(ds){ ds.style.display = window.chelIsEditor ? 'flex' : 'none'; }
+  if(st){ st.textContent = 'Auto-backup: ' + (window.chelBackupStatus || 'pending') + ' · one backup per day, kept in the cloud.'; }
+}
+window.addEventListener('chel-sync-changed', chelUpdateSyncUI);
+window.addEventListener('chel-auth-changed', chelUpdateSyncUI);
+
+function chelDownloadFile(filename, text, mime){
+  const blob = new Blob([text], {type: mime});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500);
+}
+function chelDateStamp(){
+  const d = new Date();
+  return d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0');
+}
+function chelCsvCell(v){
+  const s = String(v === undefined || v === null ? '' : v);
+  return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+}
+
+function chelExportPurchasedCSV(){
+  if(!window.chelPartsSynced && !confirm('Live data has not loaded from the server, so this export would show default values, not your saved data. Export anyway?')) return;
+  const rows = [['Area','Category','Part ID','Part','Listed price','Actual price paid','Tax paid','Total paid','Link']];
+  let sumActual = 0, sumTax = 0, n = 0;
+  getAllParts().forEach(p => {
+    const st = partsState[p.id];
+    if(!st || !st.purchased) return;
+    const actual = typeof st.actualPrice === 'number' ? st.actualPrice : p.price;
+    const hasTax = typeof st.taxPaid === 'number';
+    const tax = hasTax ? st.taxPaid : 0;
+    sumActual += actual; sumTax += tax; n++;
+    rows.push([p.area, p.cat, p.id, p.name, p.price.toFixed(2), actual.toFixed(2), hasTax ? tax.toFixed(2) : '', (actual + tax).toFixed(2), st.link || '']);
+  });
+  rows.push(['','','','TOTAL (' + n + ' parts)','',sumActual.toFixed(2),sumTax.toFixed(2),(sumActual+sumTax).toFixed(2),'']);
+  const csv = '\uFEFF' + rows.map(r => r.map(chelCsvCell).join(',')).join('\r\n');
+  chelDownloadFile('chel-purchased-' + chelDateStamp() + '.csv', csv, 'text/csv;charset=utf-8');
+}
+
+function chelDownloadBackupJSON(){
+  if(!window.chelPartsSynced && !confirm('Live data has not loaded from the server, so this file would hold default values, not your saved data. Download anyway?')) return;
+  const payload = { app:'chel-parts-list', version:1, savedAt:new Date().toISOString(), partsState, customParts, tools };
+  chelDownloadFile('chel-parts-backup-' + chelDateStamp() + '.json', JSON.stringify(payload, null, 1), 'application/json');
+}
+
+async function chelBackupNow(){
+  if(!window.chelPartsSynced){ alert('Live data has not loaded from the server yet, so there is nothing trustworthy to back up. Refresh and try again.'); return; }
+  const r = await window.chelFirebase.saveBackupNow('manual', partsState);
+  alert(r.ok ? 'Backed up to the cloud.' : 'Backup failed: ' + r.message);
+}
+
+function chelCountSummary(map){
+  const ids = Object.keys(map || {});
+  const purchased = ids.filter(id => map[id] && map[id].purchased).length;
+  const taxed = ids.filter(id => map[id] && typeof map[id].taxPaid === 'number').length;
+  return { entries: ids.length, purchased, taxed };
+}
+
+async function chelRestoreEntries(map, sourceLabel){
+  if(!window.chelPartsSynced){ alert('Live data has not loaded from the server yet. Refresh and try again.'); return; }
+  const c = chelCountSummary(map);
+  if(!confirm('Restore ' + c.entries + ' parts from ' + sourceLabel + ' (' + c.purchased + ' purchased, ' + c.taxed + ' with tax entered)?\n\nThis replaces the saved state of those parts. A backup of the current state is saved first.')) return;
+  const b = await window.chelFirebase.saveBackupNow('pre-restore', partsState);
+  if(!b.ok){ alert('Could not save a safety backup first, so nothing was restored: ' + b.message); return; }
+  const r = await window.chelFirebase.restorePartsState(map);
+  alert(r.ok ? 'Restored ' + r.count + ' parts.' : 'Restore failed: ' + r.message);
+}
+
+function chelRestoreFromFile(input){
+  const file = input.files && input.files[0];
+  input.value = '';
+  if(!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    try{
+      const obj = JSON.parse(reader.result);
+      const map = obj && obj.partsState ? obj.partsState : obj;
+      const ok = map && typeof map === 'object' && Object.values(map).every(v => v && typeof v === 'object' && 'purchased' in v);
+      if(!ok){ alert('That file does not look like a Chel parts backup.'); return; }
+      chelRestoreEntries(map, 'file "' + file.name + '"');
+    }catch(e){
+      alert('Could not read that file: ' + e.message);
+    }
+  };
+  reader.readAsText(file);
+}
+
+let chelCloudBackups = [];
+async function chelOpenCloudBackups(){
+  const panel = document.getElementById('backupPanel');
+  panel.style.display = 'block';
+  panel.textContent = 'Loading backups…';
+  const r = await window.chelFirebase.listBackups(40);
+  if(!r.ok){ panel.textContent = 'Could not load backups: ' + r.message; return; }
+  chelCloudBackups = r.backups;
+  if(!chelCloudBackups.length){ panel.textContent = 'No cloud backups yet. One is created automatically the first time you load this page logged in each day.'; return; }
+  panel.innerHTML = '<div style="margin-bottom:6px;color:var(--brass);">Cloud backups (newest first)</div>' + chelCloudBackups.map((b,i) => {
+    const c = chelCountSummary(b.data);
+    const when = b.savedAt ? new Date(b.savedAt).toLocaleString() : b.key;
+    return '<div class="bk-row"><span>' + when + ' · ' + b.kind + ' · ' + c.purchased + ' purchased, ' + c.taxed + ' with tax</span><button onclick="chelRestoreCloud(' + i + ')">Restore</button></div>';
+  }).join('') + '<div style="margin-top:6px;"><button onclick="document.getElementById(\'backupPanel\').style.display=\'none\'">Close</button></div>';
+}
+function chelRestoreCloud(i){
+  const b = chelCloudBackups[i];
+  if(b) chelRestoreEntries(b.data, 'the ' + (b.savedAt ? new Date(b.savedAt).toLocaleString() : b.key) + ' backup');
 }
 
 function chelStartApp(){

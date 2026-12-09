@@ -25,6 +25,32 @@
 
   window.chelIsEditor = false;
 
+  // Writes are blocked until the document has been confirmed by the SERVER (not the local cache),
+  // so a failed or partial load can never overwrite real data.
+  const syncFlags = { buildSteps:false, resolvedIssues:false };
+  const latest = { buildSteps:null, resolvedIssues:null };
+  let dashBackupDone = false;
+
+  function localDateStr(){
+    const d = new Date();
+    return d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0');
+  }
+  // One automatic backup per day of the build-step checkboxes and resolved issues.
+  async function tryDashBackup(){
+    try{
+      if(dashBackupDone || !auth.currentUser || !syncFlags.buildSteps || !syncFlags.resolvedIssues) return;
+      if(!latest.buildSteps || Object.keys(latest.buildSteps).length === 0) return;
+      dashBackupDone = true;
+      const ref = doc(db, 'chel', 'backup-dashboard-' + localDateStr());
+      const existing = await getDoc(ref);
+      if(!existing.exists()){
+        await setDoc(ref, { buildSteps: JSON.parse(JSON.stringify(latest.buildSteps)), resolvedIssues: JSON.parse(JSON.stringify(latest.resolvedIssues || [])), savedAt: Date.now(), kind: 'daily' });
+      }
+    }catch(e){
+      console.error('dashboard backup failed', e);
+    }
+  }
+
   window.chelFirebase = {
     onPartsStateChange(callback){
       const ref = doc(db, 'chel', 'partsState');
@@ -34,11 +60,16 @@
     },
     onBuildStepsChange(callback){
       const ref = doc(db, 'chel', 'buildSteps');
-      return onSnapshot(ref, (snap) => {
-        callback(snap.exists() ? (snap.data().data || {}) : {});
-      }, (err) => { console.error('buildSteps listener error', err); });
+      return onSnapshot(ref, { includeMetadataChanges: true }, (snap) => {
+        syncFlags.buildSteps = !snap.metadata.fromCache;
+        const data = snap.exists() ? (snap.data().data || {}) : {};
+        latest.buildSteps = syncFlags.buildSteps ? data : null;
+        callback(data);
+        tryDashBackup();
+      }, (err) => { syncFlags.buildSteps = false; console.error('buildSteps listener error', err); });
     },
     async setBuildSteps(obj){
+      if(!syncFlags.buildSteps){ console.error('setBuildSteps blocked: not synced from server'); return false; }
       try{
         const clean = JSON.parse(JSON.stringify(obj));
         await setDoc(doc(db, 'chel', 'buildSteps'), { data: clean });
@@ -50,11 +81,16 @@
     },
     onResolvedIssuesChange(callback){
       const ref = doc(db, 'chel', 'resolvedIssues');
-      return onSnapshot(ref, (snap) => {
-        callback(snap.exists() ? (snap.data().data || []) : []);
-      }, (err) => { console.error('resolvedIssues listener error', err); });
+      return onSnapshot(ref, { includeMetadataChanges: true }, (snap) => {
+        syncFlags.resolvedIssues = !snap.metadata.fromCache;
+        const data = snap.exists() ? (snap.data().data || []) : [];
+        latest.resolvedIssues = syncFlags.resolvedIssues ? data : null;
+        callback(data);
+        tryDashBackup();
+      }, (err) => { syncFlags.resolvedIssues = false; console.error('resolvedIssues listener error', err); });
     },
     async setResolvedIssues(arr){
+      if(!syncFlags.resolvedIssues){ console.error('setResolvedIssues blocked: not synced from server'); return false; }
       try{
         const clean = JSON.parse(JSON.stringify(arr));
         await setDoc(doc(db, 'chel', 'resolvedIssues'), { data: clean });
@@ -80,6 +116,7 @@
   onAuthStateChanged(auth, (user) => {
     window.chelIsEditor = !!user;
     window.dispatchEvent(new CustomEvent('chel-auth-changed', { detail: { loggedIn: !!user, email: user ? user.email : null } }));
+    tryDashBackup();
   });
 
   window.dispatchEvent(new Event('chel-firebase-ready'));
