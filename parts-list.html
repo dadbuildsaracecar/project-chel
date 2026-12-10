@@ -404,7 +404,7 @@
     margin-bottom:8px; overflow:hidden;
   }
   .parts-list summary{
-    cursor:pointer; padding:12px 14px; display:flex; justify-content:space-between; align-items:center;
+    cursor:pointer; padding:12px 14px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:2px 8px;
     font-family:'Oswald',sans-serif; text-transform:uppercase; letter-spacing:0.5px; font-size:0.92rem;
     list-style:none;
   }
@@ -621,14 +621,15 @@
       </div>
       <div class="price-block">
         <div class="price" id="projectSpent">$0.00</div>
-        <div class="price-label">total spent (actual, all areas)</div>
+        <div class="price-label">total spent (actual, pre-tax, all areas)</div>
       </div>
     </div>
     <table class="spec-table" style="margin-top:14px;">
       <tr><td>Remaining (projected, unpurchased)</td><td id="projectRemaining">$0.00</td></tr>
       <tr><td>Grand total (spent + remaining)</td><td id="projectGrandTotal">$0.00</td></tr>
+      <tr><td>Sales tax paid (tracked for registration)</td><td id="projectTaxPaid">$0.00</td></tr>
     </table>
-    <div class="part-note" style="margin-top:10px;">Shipping costs are not tracked here — this reflects parts + tax only.</div>
+    <div class="part-note" style="margin-top:10px;">All dollar figures here and in the category headers are pre-tax. Sales tax paid is tracked separately above and itemized per part in the CSV export. Shipping costs are not tracked here.</div>
   </div>
 
   <div class="hero-card" style="margin-bottom:22px; border-color:var(--brass);">
@@ -1864,6 +1865,18 @@ function gaugeSVG(pct, color){
 let partsState = {}; // id -> {purchased, link}
 
 function fmt(n){ return '$' + n.toLocaleString(undefined,{minimumFractionDigits:2, maximumFractionDigits:2}); }
+// What a purchased part actually cost, PRE-TAX: the actual price paid (or the listed price if none entered).
+// Sales tax is tracked separately (see taxPaidAmount) for vehicle registration.
+function paidAmount(p){
+  const st = partsState[p.id];
+  if(!st || !st.purchased) return 0;
+  return (typeof st.actualPrice === 'number') ? st.actualPrice : p.price;
+}
+function taxPaidAmount(p){
+  const st = partsState[p.id];
+  if(!st || !st.purchased) return 0;
+  return (typeof st.taxPaid === 'number') ? st.taxPaid : 0;
+}
 
 let hasAppliedLinkHighlight = false;
 function expandLinkedCategories(){
@@ -1930,11 +1943,7 @@ async function savePart(id){
 function renderHero(){
   const engineParts = getAllParts().filter(p=>p.area==='Engine');
   const total = engineParts.reduce((s,p)=>s+p.price,0);
-  const purchasedValue = engineParts.reduce((s,p)=>{
-    const st = partsState[p.id];
-    if(!st?.purchased) return s;
-    return s + (typeof st.actualPrice === 'number' ? st.actualPrice : p.price);
-  }, 0);
+  const purchasedValue = engineParts.reduce((s,p)=>s+paidAmount(p), 0);
   const purchasedCount = engineParts.filter(p => partsState[p.id]?.purchased).length;
   document.getElementById('heroPrice').textContent = fmt(total);
   document.getElementById('heroProgress').textContent = `${purchasedCount}/${engineParts.length} parts checked off · ${fmt(purchasedValue)} committed`;
@@ -1942,12 +1951,13 @@ function renderHero(){
 }
 
 function renderProjectTotals(){
-  let spent = 0, remaining = 0, doneCount = 0;
+  let spent = 0, remaining = 0, doneCount = 0, taxTotal = 0;
   const all = getAllParts();
   all.forEach(p=>{
     const st = partsState[p.id];
     if(st?.purchased){
-      spent += (typeof st.actualPrice === 'number') ? st.actualPrice : p.price;
+      spent += paidAmount(p);
+      taxTotal += taxPaidAmount(p);
       doneCount++;
     } else {
       remaining += p.price;
@@ -1957,6 +1967,8 @@ function renderProjectTotals(){
   if(!el) return; // card not on page
   el.textContent = fmt(spent);
   document.getElementById('projectRemaining').textContent = fmt(remaining);
+  const taxEl = document.getElementById('projectTaxPaid');
+  if(taxEl) taxEl.textContent = fmt(taxTotal);
   document.getElementById('projectGrandTotal').textContent = fmt(spent + remaining);
   document.getElementById('projectTotalsSub').textContent = `${doneCount}/${all.length} parts checked off across all areas`;
 }
@@ -2055,12 +2067,13 @@ function renderPartsForArea(area, containerId){
   const cats = [...new Set(areaParts.map(p=>p.cat))];
   el.innerHTML = cats.map(cat => {
     const items = areaParts.filter(p=>p.cat===cat);
-    const subtotal = items.reduce((s,p)=>s+p.price,0);
+    const spent = items.reduce((s,p)=>s+paidAmount(p),0);
+    const remaining = items.reduce((s,p)=>s+(partsState[p.id]?.purchased ? 0 : p.price),0);
     const done = items.filter(p=>partsState[p.id]?.purchased).length;
     const key = area + '::' + cat;
     const isOpen = !!categoryOpenState[key];
     return `<details data-key="${key.replace(/"/g,'&quot;')}" ${isOpen ? 'open' : ''}>
-      <summary>${cat}<span class="cat-meta">${done}/${items.length} · ${fmt(subtotal)}</span></summary>
+      <summary>${cat}<span class="cat-meta">${done}/${items.length} · spent ${fmt(spent)} / remaining ${fmt(remaining)}</span></summary>
       ${items.map(p => partRowHTML(p)).join('')}
     </details>`;
   }).join('');
